@@ -31,7 +31,8 @@ function freshState() {
   return { title: "", video: null, pb: { playing: false, pos: 0, at: now(), rate: 1 }, queue: [], chat: [], settings: { voice: true, cam: true }, poll: null, stats: freshStats() };
 }
 const RATE = () => state.pb.rate || 1;
-const expectedPos = () => state.pb.playing ? state.pb.pos + (now() - state.pb.at) / 1000 * RATE() : state.pb.pos;
+// Während des gemeinsamen Starts (startHold) steht die Raum-Position still, bis alle bereit sind
+const expectedPos = () => state.pb.playing && !state.startHold ? state.pb.pos + (now() - state.pb.at) / 1000 * RATE() : state.pb.pos;
 const setPb = (playing, pos, rate = RATE()) => { state.pb = { playing, pos, at: now(), rate }; };
 const leader = () => [...people].sort((a, b) => (a.joinedAt - b.joinedAt) || (a.id < b.id ? -1 : 1))[0];
 const isLeader = () => { const l = leader(); return !l || l.id === me.id; };

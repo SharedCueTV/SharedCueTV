@@ -125,7 +125,9 @@ function renderAdHold() {
 }
 function enforce(fromOp) {
   if (!player || !player.ready || player.manual || !state.video || loadedKey !== vkey(state.video)) return;
-  if (player.inAd) return;   // während Werbung nichts erzwingen – danach wird aufgeholt
+  if (player.inAd) return;
+  // Gemeinsamer Start: wer bereit ist, wartet angehalten auf die anderen
+  if (state.startHold && state.startHold.ready[me.id]) { if (player.isPlaying()) player.pause(); return; }   // während Werbung nichts erzwingen – danach wird aufgeholt
   const want = state.pb.playing;
   if (want && !player.isPlaying() && !player.isBuffering()) { player.play(); lastPlayCmd = now(); setTimeout(checkBlocked, 2000); }
   if (!want && player.isPlaying()) player.pause();
@@ -143,6 +145,7 @@ function enforce(fromOp) {
 
 function checkBlocked() {
   if (!player || !player.ready || player.manual || player.inAd || !state.pb.playing) return;
+  if (state.startHold && state.startHold.ready[me.id]) return;
   detectAd(); if (player.inAd) return;
   if (player.kind === "tw" && !player.blocked && player.isBuffering()) return;
   if (player.isPlaying() || player.isBuffering()) { player._retried = 0; return; }
@@ -249,9 +252,46 @@ setInterval(() => {
 setInterval(() => {
   if (!room || !synced || !transport || !isLeader() || people.length < 2) return;
   if (!state.video || !player || !player.ready || player.manual || loadedKey !== vkey(state.video)) return;
-  if (player.isBuffering() || player.inAd) return;
+  if (player.isBuffering() || player.inAd || state.startHold) return;
   if (!player.live && Math.abs(player.time() - expectedPos()) > 3) return; // eigener Player hängt hinterher → nicht als Referenz senden
   const pos = player.live ? 0 : player.time();
   setPb(state.pb.playing, pos);
   transport.send("tick", { v: vkey(state.video), pos, playing: state.pb.playing, rate: RATE() });
 }, TICK_MS);
+
+// ---------------------------------------------------------------- Gemeinsamer Start
+// Neues Video: Jeder Player lädt und läuft kurz an (damit er puffert), hält dann an der Startposition an
+// und meldet „bereit“. Sind alle bereit – oder nach START_HOLD_MAX –, startet der Leader für alle gleichzeitig.
+// Läuft bei jemandem Werbung, wartet der Raum wie sonst auch, bis sie vorbei ist (siehe Werbung/„ad-hold“).
+const START_HOLD_SRCS = new Set(["yt", "twv", "tt", "file"]);
+const START_HOLD_MAX = 3000;
+function startHoldTick() {
+  const h = state.startHold;
+  if (!h || !room || !synced) { renderStartHold(); return; }
+  if (vkey(state.video) !== h.key) { state.startHold = null; renderStartHold(); return; }
+  if (!h.ready[me.id] && player && player.ready && loadedKey === h.key && !player.inAd) {
+    let ok = !!(player.live || player.manual);
+    if (!ok && player.isPlaying()) {
+      player.pause();
+      if (Math.abs(player.time() - h.pos) > 0.3) player.seek(h.pos);
+      ok = true;
+    }
+    if (ok) send({ k: "ready", v: h.key });
+  }
+  const adWait = (state.adWait || []).length > 0;
+  if (state.startHold && isLeader() && !adWait && (people.every(p => h.ready[p.id]) || now() - h.at > START_HOLD_MAX)) {
+    send({ k: "play", pos: h.pos, start: true });
+  }
+  renderStartHold();
+}
+// Kleiner Hinweis oben im Bild, solange auf den gemeinsamen Start gewartet wird
+function renderStartHold() {
+  const el = $("#startHold"); if (!el) return;
+  const h = state.startHold;
+  const show = !!h && !state.adHeld && now() - h.at > 400;
+  el.hidden = !show;
+  if (!show) return;
+  const late = now() - h.at > 1500 ? people.filter(p => !h.ready[p.id] && p.id !== me.id).map(p => p.name) : [];
+  $("#startHoldTxt").textContent = late.length ? `Startet gleich – warte auf ${late.join(", ")}` : "Startet gleich …";
+}
+setInterval(startHoldTick, 200);

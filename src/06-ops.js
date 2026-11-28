@@ -16,6 +16,8 @@ function applyOp(op, local) {
       if (bc.active && !(op.video && op.video.src === "live" && op.video.ref === me.id)) stopBroadcast(true);
       state.video = op.video;
       setPb(op.playing !== false, op.pos || 0, 1);
+      // Gemeinsamer Start: alle laden, halten an der Startposition an und laufen erst zusammen los
+      state.startHold = op.video && op.playing !== false && START_HOLD_SRCS.has(op.video.src) ? { key: vkey(op.video), pos: op.pos || 0, at: now(), ready: {} } : null;
       state.adWait = []; state.adHeld = false;
       if (player) { player.inAd = false; player.inAdSent = false; player._lt = null; player._adHits = 0; player.loadAt = now(); }
       hideUpNext();
@@ -23,9 +25,10 @@ function applyOp(op, local) {
       if (!local && op.video) actorToast(`${actor} startet: ${op.video.title}`);
       break;
     }
-    case "play": state.adHeld = false; setPb(true, op.pos); if (!local) actorToast(`${actor} hat abgespielt`); flash("play_arrow"); break;
-    case "pause": setPb(false, op.pos); if (!local) actorToast(`${actor} hat pausiert`); flash("pause"); break;
-    case "seek": setPb(state.pb.playing, op.pos); if (!local) actorToast(`${actor} spult zu ${fmt(op.pos)}`); break;
+    case "play": state.adHeld = false; state.startHold = null; setPb(true, op.pos); if (op.start) break; if (!local) actorToast(`${actor} hat abgespielt`); flash("play_arrow"); break;
+    case "ready": if (state.startHold && state.startHold.key === op.v) state.startHold.ready[op.by] = 1; return;
+    case "pause": state.startHold = null; setPb(false, op.pos); if (!local) actorToast(`${actor} hat pausiert`); flash("pause"); break;
+    case "seek": state.startHold = null; setPb(state.pb.playing, op.pos); if (!local) actorToast(`${actor} spult zu ${fmt(op.pos)}`); break;
     case "qadd":
       if (!state.queue.some(q => q.qid === op.item.qid)) { state.queue.push(op.item); bump("added", op.item.byName); }
       if (!local) showNotice(`${actor} hat „${op.item.title}“ zur Warteschlange hinzugefügt`);
@@ -132,6 +135,7 @@ function onMessage(t, d, from) {
     synced = true; refreshWanted = false;
     state = clean;
     state.pb.at = now();
+    if (state.startHold) state.startHold.at = now();
     if (state.poll) state.poll.endsAt = now() + (state.poll.leftMs || 0);
     mergeSavedStats();
     if (wasRefresh) actorToast("Wieder verbunden – Stand aktualisiert");

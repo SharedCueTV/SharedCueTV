@@ -27,7 +27,8 @@ function validItem(it) {
 
 const OP_RULES = {
   load: op => (op.video == null || validItem(op.video)) && isOptNum(op.pos, -10, 1e7) && isOptBool(op.playing) && isOptStr(op.prev, 2100),
-  play: op => isNum(op.pos, -10, 1e7),
+  play: op => isNum(op.pos, -10, 1e7) && isOptBool(op.start),
+  ready: op => isStr(op.v, 2100),
   pause: op => isNum(op.pos, -10, 1e7),
   seek: op => isNum(op.pos, -10, 1e7),
   rate: op => isOptNum(op.pos, -10, 1e7) && isNum(op.rate, 0.25, 2),
@@ -89,6 +90,8 @@ function cleanSnapshot(s) {
   if (!s.settings || typeof s.settings !== "object") out.settings = { voice: true, cam: true };
   if (!s.stats || typeof s.stats !== "object") out.stats = freshStats();
   if (!Array.isArray(s.adWait)) out.adWait = [];
+  const h = s.startHold;
+  out.startHold = h && typeof h === "object" && isStr(h.key, 2100) && isNum(h.pos, 0, 1e7) ? { key: h.key, pos: h.pos, at: 0, ready: {} } : null;
   if (s.poll && (typeof s.poll !== "object" || !Array.isArray(s.poll.options) || !s.poll.options.every(validItem))) out.poll = null;
   return out;
 }

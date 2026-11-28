@@ -539,7 +539,8 @@ function freshState() {
   return { title: "", video: null, pb: { playing: false, pos: 0, at: now(), rate: 1 }, queue: [], chat: [], settings: { voice: true, cam: true }, poll: null, stats: freshStats() };
 }
 const RATE = () => state.pb.rate || 1;
-const expectedPos = () => state.pb.playing ? state.pb.pos + (now() - state.pb.at) / 1000 * RATE() : state.pb.pos;
+// Während des gemeinsamen Starts (startHold) steht die Raum-Position still, bis alle bereit sind
+const expectedPos = () => state.pb.playing && !state.startHold ? state.pb.pos + (now() - state.pb.at) / 1000 * RATE() : state.pb.pos;
 const setPb = (playing, pos, rate = RATE()) => { state.pb = { playing, pos, at: now(), rate }; };
 const leader = () => [...people].sort((a, b) => (a.joinedAt - b.joinedAt) || (a.id < b.id ? -1 : 1))[0];
 const isLeader = () => { const l = leader(); return !l || l.id === me.id; };
@@ -568,6 +569,8 @@ function applyOp(op, local) {
       if (bc.active && !(op.video && op.video.src === "live" && op.video.ref === me.id)) stopBroadcast(true);
       state.video = op.video;
       setPb(op.playing !== false, op.pos || 0, 1);
+      // Gemeinsamer Start: alle laden, halten an der Startposition an und laufen erst zusammen los
+      state.startHold = op.video && op.playing !== false && START_HOLD_SRCS.has(op.video.src) ? { key: vkey(op.video), pos: op.pos || 0, at: now(), ready: {} } : null;
       state.adWait = []; state.adHeld = false;
       if (player) { player.inAd = false; player.inAdSent = false; player._lt = null; player._adHits = 0; player.loadAt = now(); }
       hideUpNext();
@@ -575,9 +578,10 @@ function applyOp(op, local) {
       if (!local && op.video) actorToast(`${actor} startet: ${op.video.title}`);
       break;
     }
-    case "play": state.adHeld = false; setPb(true, op.pos); if (!local) actorToast(`${actor} hat abgespielt`); flash("play_arrow"); break;
-    case "pause": setPb(false, op.pos); if (!local) actorToast(`${actor} hat pausiert`); flash("pause"); break;
-    case "seek": setPb(state.pb.playing, op.pos); if (!local) actorToast(`${actor} spult zu ${fmt(op.pos)}`); break;
+    case "play": state.adHeld = false; state.startHold = null; setPb(true, op.pos); if (op.start) break; if (!local) actorToast(`${actor} hat abgespielt`); flash("play_arrow"); break;
+    case "ready": if (state.startHold && state.startHold.key === op.v) state.startHold.ready[op.by] = 1; return;
+    case "pause": state.startHold = null; setPb(false, op.pos); if (!local) actorToast(`${actor} hat pausiert`); flash("pause"); break;
+    case "seek": state.startHold = null; setPb(state.pb.playing, op.pos); if (!local) actorToast(`${actor} spult zu ${fmt(op.pos)}`); break;
     case "qadd":
       if (!state.queue.some(q => q.qid === op.item.qid)) { state.queue.push(op.item); bump("added", op.item.byName); }
       if (!local) showNotice(`${actor} hat „${op.item.title}“ zur Warteschlange hinzugefügt`);
@@ -684,6 +688,7 @@ function onMessage(t, d, from) {
     synced = true; refreshWanted = false;
     state = clean;
     state.pb.at = now();
+    if (state.startHold) state.startHold.at = now();
     if (state.poll) state.poll.endsAt = now() + (state.poll.leftMs || 0);
     mergeSavedStats();
     if (wasRefresh) actorToast("Wieder verbunden – Stand aktualisiert");
@@ -729,7 +734,8 @@ function validItem(it) {
 
 const OP_RULES = {
   load: op => (op.video == null || validItem(op.video)) && isOptNum(op.pos, -10, 1e7) && isOptBool(op.playing) && isOptStr(op.prev, 2100),
-  play: op => isNum(op.pos, -10, 1e7),
+  play: op => isNum(op.pos, -10, 1e7) && isOptBool(op.start),
+  ready: op => isStr(op.v, 2100),
   pause: op => isNum(op.pos, -10, 1e7),
   seek: op => isNum(op.pos, -10, 1e7),
   rate: op => isOptNum(op.pos, -10, 1e7) && isNum(op.rate, 0.25, 2),
@@ -791,6 +797,8 @@ function cleanSnapshot(s) {
   if (!s.settings || typeof s.settings !== "object") out.settings = { voice: true, cam: true };
   if (!s.stats || typeof s.stats !== "object") out.stats = freshStats();
   if (!Array.isArray(s.adWait)) out.adWait = [];
+  const h = s.startHold;
+  out.startHold = h && typeof h === "object" && isStr(h.key, 2100) && isNum(h.pos, 0, 1e7) ? { key: h.key, pos: h.pos, at: 0, ready: {} } : null;
   if (s.poll && (typeof s.poll !== "object" || !Array.isArray(s.poll.options) || !s.poll.options.every(validItem))) out.poll = null;
   return out;
 }
@@ -923,7 +931,9 @@ function renderAdHold() {
 }
 function enforce(fromOp) {
   if (!player || !player.ready || player.manual || !state.video || loadedKey !== vkey(state.video)) return;
-  if (player.inAd) return;   // während Werbung nichts erzwingen – danach wird aufgeholt
+  if (player.inAd) return;
+  // Gemeinsamer Start: wer bereit ist, wartet angehalten auf die anderen
+  if (state.startHold && state.startHold.ready[me.id]) { if (player.isPlaying()) player.pause(); return; }   // während Werbung nichts erzwingen – danach wird aufgeholt
   const want = state.pb.playing;
   if (want && !player.isPlaying() && !player.isBuffering()) { player.play(); lastPlayCmd = now(); setTimeout(checkBlocked, 2000); }
   if (!want && player.isPlaying()) player.pause();
@@ -941,6 +951,7 @@ function enforce(fromOp) {
 
 function checkBlocked() {
   if (!player || !player.ready || player.manual || player.inAd || !state.pb.playing) return;
+  if (state.startHold && state.startHold.ready[me.id]) return;
   detectAd(); if (player.inAd) return;
   if (player.kind === "tw" && !player.blocked && player.isBuffering()) return;
   if (player.isPlaying() || player.isBuffering()) { player._retried = 0; return; }
@@ -1047,12 +1058,49 @@ setInterval(() => {
 setInterval(() => {
   if (!room || !synced || !transport || !isLeader() || people.length < 2) return;
   if (!state.video || !player || !player.ready || player.manual || loadedKey !== vkey(state.video)) return;
-  if (player.isBuffering() || player.inAd) return;
+  if (player.isBuffering() || player.inAd || state.startHold) return;
   if (!player.live && Math.abs(player.time() - expectedPos()) > 3) return; // eigener Player hängt hinterher → nicht als Referenz senden
   const pos = player.live ? 0 : player.time();
   setPb(state.pb.playing, pos);
   transport.send("tick", { v: vkey(state.video), pos, playing: state.pb.playing, rate: RATE() });
 }, TICK_MS);
+
+// ---------------------------------------------------------------- Gemeinsamer Start
+// Neues Video: Jeder Player lädt und läuft kurz an (damit er puffert), hält dann an der Startposition an
+// und meldet „bereit“. Sind alle bereit – oder nach START_HOLD_MAX –, startet der Leader für alle gleichzeitig.
+// Läuft bei jemandem Werbung, wartet der Raum wie sonst auch, bis sie vorbei ist (siehe Werbung/„ad-hold“).
+const START_HOLD_SRCS = new Set(["yt", "twv", "tt", "file"]);
+const START_HOLD_MAX = 3000;
+function startHoldTick() {
+  const h = state.startHold;
+  if (!h || !room || !synced) { renderStartHold(); return; }
+  if (vkey(state.video) !== h.key) { state.startHold = null; renderStartHold(); return; }
+  if (!h.ready[me.id] && player && player.ready && loadedKey === h.key && !player.inAd) {
+    let ok = !!(player.live || player.manual);
+    if (!ok && player.isPlaying()) {
+      player.pause();
+      if (Math.abs(player.time() - h.pos) > 0.3) player.seek(h.pos);
+      ok = true;
+    }
+    if (ok) send({ k: "ready", v: h.key });
+  }
+  const adWait = (state.adWait || []).length > 0;
+  if (state.startHold && isLeader() && !adWait && (people.every(p => h.ready[p.id]) || now() - h.at > START_HOLD_MAX)) {
+    send({ k: "play", pos: h.pos, start: true });
+  }
+  renderStartHold();
+}
+// Kleiner Hinweis oben im Bild, solange auf den gemeinsamen Start gewartet wird
+function renderStartHold() {
+  const el = $("#startHold"); if (!el) return;
+  const h = state.startHold;
+  const show = !!h && !state.adHeld && now() - h.at > 400;
+  el.hidden = !show;
+  if (!show) return;
+  const late = now() - h.at > 1500 ? people.filter(p => !h.ready[p.id] && p.id !== me.id).map(p => p.name) : [];
+  $("#startHoldTxt").textContent = late.length ? `Startet gleich – warte auf ${late.join(", ")}` : "Startet gleich …";
+}
+setInterval(startHoldTick, 200);
 
 // ======================================================== src/08-render.js
 // ---------------------------------------------------------------- Rendering
@@ -2678,7 +2726,7 @@ document.addEventListener("keydown", e => {
 // Diagnose in der Browser-Konsole: __sharedcue()
 window.__sharedcue = () => ({ synced, leader: (leader() || {}).name, isLeader: isLeader(), people: people.map(p => p.name), video: vkey(state.video), loadedKey, pb: { ...state.pb }, expected: +expectedPos().toFixed(2), playerTime: player && player.ready ? +player.time().toFixed(2) : null, playing: player && player.ready ? player.isPlaying() : null, buffering: player && player.ready ? player.isBuffering() : null, ytState: player && player.p && player.p.getPlayerState ? player.p.getPlayerState() : null, autoMuted, volume: player && player.ready && player.vol ? player.vol() : null, muted: player && player.ready && player.isMuted ? player.isMuted() : null, lastCorrection: now() - lastCorrection, rate: RATE(),
   // für automatische Tests
-  channel: room && room.channel, me: me.id, title: state.title, queue: state.queue.map(q => q.title), chat: state.chat.map(m => m.text), settings: { ...state.settings } });
+  channel: room && room.channel, me: me.id, startHold: state.startHold ? Object.keys(state.startHold.ready).length : null, title: state.title, queue: state.queue.map(q => q.title), chat: state.chat.map(m => m.text), settings: { ...state.settings } });
 // Nur im Testmodus: „Mitschauen“ wie bei einem Fehlalarm einblenden
 
 // ======================================================== src/22-boot.js
