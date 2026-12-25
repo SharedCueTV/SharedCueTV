@@ -76,12 +76,12 @@ function topList(map, unit) {
   if (!rows.length) return `<div class="muted" style="font-size:13px">Noch nichts.</div>`;
   const max = rows[0][1];
   return rows.map(([n, v], i) => `<div class="st-row"><span class="st-rank">${i === 0 ? "👑" : i + 1}</span><span class="st-name">${esc(n)}</span>
-    <span class="st-bar"><span style="width:${Math.round(v / max * 100)}%"></span></span><span class="st-val">${v}${unit}</span></div>`).join("");
+    <span class="st-bar"><span style="width:${Math.round(v / max * 100)}%"></span></span><span class="st-val">${esc(v)}${unit}</span></div>`).join("");
 }
 function renderStats() {
   const s = ST(), h = Math.floor(s.sec / 3600), m = Math.floor((s.sec % 3600) / 60);
   $("#statsBody").innerHTML = `
-    <div class="st-big"><div><b>${h ? h + " h " : ""}${m} min</b><span>zusammen geschaut</span></div><div><b>${s.videos}</b><span>Videos gestartet</span></div></div>
+    <div class="st-big"><div><b>${h ? h + " h " : ""}${m} min</b><span>zusammen geschaut</span></div><div><b>${esc(s.videos)}</b><span>Videos gestartet</span></div></div>
     <h4>Meiste Videos eingereicht</h4>${topList(s.added, "")}
     <h4>Meiste Upvotes bekommen</h4>${topList(s.upv, " ▲")}
     <h4>Reaktions-Könige</h4>${topList(s.react, "")}

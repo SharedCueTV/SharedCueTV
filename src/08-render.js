@@ -87,7 +87,7 @@ function renderQueue() {
       </div>
       <div class="votes">
         <button type="button" data-act="up" class="${mine === 1 ? "on" : ""}" aria-label="Hochvoten" aria-pressed="${mine === 1}"><span class="ms ${mine === 1 ? "fill" : ""}">arrow_upward</span></button>
-        <span class="score">${sc}</span>
+        <span class="score">${esc(sc)}</span>
         <button type="button" data-act="down" class="${mine === -1 ? "on down" : ""}" aria-label="Runtervoten" aria-pressed="${mine === -1}"><span class="ms ${mine === -1 ? "fill" : ""}">arrow_downward</span></button>
       </div></div>`;
   }).join("");

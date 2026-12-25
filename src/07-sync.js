@@ -125,9 +125,9 @@ function renderAdHold() {
 }
 function enforce(fromOp) {
   if (!player || !player.ready || player.manual || !state.video || loadedKey !== vkey(state.video)) return;
-  if (player.inAd) return;
+  if (player.inAd) return;   // während Werbung nichts erzwingen – danach wird aufgeholt
   // Gemeinsamer Start: wer bereit ist, wartet angehalten auf die anderen
-  if (state.startHold && state.startHold.ready[me.id]) { if (player.isPlaying()) player.pause(); return; }   // während Werbung nichts erzwingen – danach wird aufgeholt
+  if (state.startHold && state.startHold.ready[me.id]) { if (player.isPlaying()) player.pause(); return; }
   const want = state.pb.playing;
   if (want && !player.isPlaying() && !player.isBuffering()) { player.play(); lastPlayCmd = now(); setTimeout(checkBlocked, 2000); }
   if (!want && player.isPlaying()) player.pause();
@@ -261,10 +261,12 @@ setInterval(() => {
 
 // ---------------------------------------------------------------- Gemeinsamer Start
 // Neues Video: Jeder Player lädt und läuft kurz an (damit er puffert), hält dann an der Startposition an
-// und meldet „bereit“. Sind alle bereit – oder nach START_HOLD_MAX –, startet der Leader für alle gleichzeitig.
+// und meldet „bereit“. Sind alle bereit, startet der Leader für alle gleichzeitig. Auf Langsame wird höchstens
+// START_HOLD_MAX gewartet – aber nie gestartet, solange noch bei niemandem ein Bild da ist.
 // Läuft bei jemandem Werbung, wartet der Raum wie sonst auch, bis sie vorbei ist (siehe Werbung/„ad-hold“).
 const START_HOLD_SRCS = new Set(["yt", "twv", "tt", "file"]);
 const START_HOLD_MAX = 3000;
+const START_HOLD_LIMIT = 30000;   // Notbremse, falls ein Player nie meldet, dass er läuft
 function startHoldTick() {
   const h = state.startHold;
   if (!h || !room || !synced) { renderStartHold(); return; }
@@ -278,10 +280,13 @@ function startHoldTick() {
     }
     if (ok) send({ k: "ready", v: h.key });
   }
-  const adWait = (state.adWait || []).length > 0;
-  if (state.startHold && isLeader() && !adWait && (people.every(p => h.ready[p.id]) || now() - h.at > START_HOLD_MAX)) {
-    send({ k: "play", pos: h.pos, start: true });
-  }
+  const adWait = (state.adWait || []).length > 0, waited = now() - h.at;
+  // Einer ist bereit und die Höchstwartezeit ist um (nach dem ersten „bereit“ noch 1 s für knappe Nachzügler)
+  const due = !adWait && !!h.firstAt && waited > START_HOLD_MAX && now() - h.firstAt > 1000;
+  h.dueAt = due ? h.dueAt || now() : 0;
+  if (isLeader()) {
+    if (!adWait && (due || waited > START_HOLD_LIMIT || people.every(p => h.ready[p.id]))) send({ k: "play", pos: h.pos, start: true, v: h.key });
+  } else if (due && now() - h.dueAt > 2500) { h.dueAt = now(); requestRefresh(); }   // Start-Nachricht verloren → Stand holen
   renderStartHold();
 }
 // Kleiner Hinweis oben im Bild, solange auf den gemeinsamen Start gewartet wird
@@ -291,7 +296,8 @@ function renderStartHold() {
   const show = !!h && !state.adHeld && now() - h.at > 400;
   el.hidden = !show;
   if (!show) return;
-  const late = now() - h.at > 1500 ? people.filter(p => !h.ready[p.id] && p.id !== me.id).map(p => p.name) : [];
-  $("#startHoldTxt").textContent = late.length ? `Startet gleich – warte auf ${late.join(", ")}` : "Startet gleich …";
+  const long = now() - h.at > 1500;
+  const late = long ? people.filter(p => !h.ready[p.id] && p.id !== me.id).map(p => p.name) : [];
+  $("#startHoldTxt").textContent = long && !h.firstAt ? "Video lädt …" : late.length ? `Startet gleich – warte auf ${late.join(", ")}` : "Startet gleich …";
 }
 setInterval(startHoldTick, 200);

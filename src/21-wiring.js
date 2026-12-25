@@ -94,11 +94,9 @@ $("#back10").onclick = () => userSeek(curPos() - 10);
 $("#fwd10").onclick = () => userSeek(curPos() + 10);
 $("#skipBtn").onclick = () => { if (!state.queue.length) { toast("Die Warteschlange ist leer."); return; } const n = sortedQueue()[0]; send({ k: "load", video: n, pos: n.start || 0, playing: true }); };
 $("#resyncBtn").onclick = () => {
-  if (!player || !player.ready) return;
-  if (!player.live) player.seek(expectedPos());
-  lastCorrection = now();
-  transport && transport.send("hello", {}); // frischen Stand holen
-  synced = true;
+  // Frischen Stand vom Leader holen; wer gerade erst beitritt, fragt einfach noch einmal nach
+  if (synced) requestRefresh(); else transport && transport.send("hello", {});
+  if (player && player.ready) { if (!player.live) player.seek(expectedPos()); lastCorrection = now(); }
   toast("Neu synchronisiert");
 };
 const seekEl = $("#seek");
@@ -188,6 +186,7 @@ document.addEventListener("keydown", e => {
   if (e.key === "Escape") { $("#inviteModal").hidden = true; $("#settingsModal").hidden = true; $("#extModal").hidden = true; $("#meMenu").hidden = true; return; }
   const tag = (e.target.tagName || "").toLowerCase();
   if (tag === "input" || tag === "textarea" || e.target.isContentEditable) return;
+  if (e.ctrlKey || e.metaKey || e.altKey) return;   // Browser-Kürzel wie Strg+L oder Strg+F in Ruhe lassen
   if (e.key === " " || e.key === "k") { e.preventDefault(); userToggle(); }
   else if (e.key === "ArrowLeft" || e.key === "j") { e.preventDefault(); $("#back10").click(); }
   else if (e.key === "ArrowRight" || e.key === "l") { e.preventDefault(); $("#fwd10").click(); }

@@ -9,7 +9,7 @@ async function addLink(raw, inputEl) {
   if (inputEl) { inputEl.disabled = false; inputEl.focus(); }
   if (!item) { toast("TikTok-Kurzlink nicht lesbar. Öffne ihn einmal und kopiere die volle Adresse (tiktok.com/@…/video/…).", 5000); return; }
   if (inputEl) inputEl.value = "";
-  if (!state.video) send({ k: "load", video: item, pos: item.start || 0, playing: true });
+  if (!state.video) send({ k: "load", video: item, pos: item.start || 0, playing: true, fresh: true });
   else { send({ k: "qadd", item }); toast("Zur Warteschlange hinzugefügt"); }
 }
 // YouTube-Playlist: Video-IDs über einen unsichtbaren YouTube-Player holen (kein API-Schlüssel nötig)
@@ -47,7 +47,7 @@ async function addPlaylist(list, inputEl) {
   }));
   if (inputEl) { inputEl.disabled = false; inputEl.value = ""; inputEl.focus(); }
   let rest = items;
-  if (!state.video) { send({ k: "load", video: items[0], pos: 0, playing: true }); rest = items.slice(1); }
+  if (!state.video) { send({ k: "load", video: items[0], pos: 0, playing: true, fresh: true }); rest = items.slice(1); }
   if (rest.length) send({ k: "qaddMany", items: rest });
   toast(`Playlist: ${items.length} Videos hinzugefügt`, 3000);
 }

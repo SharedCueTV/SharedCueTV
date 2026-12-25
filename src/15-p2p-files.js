@@ -44,7 +44,7 @@ async function addFiles(files) {
     myFiles.set(fid, { file, url });
     const item = { qid: uid(8), src: "file", ref: "p2p:" + fid, kind: isAudio ? "audio" : "video", title: file.name.replace(/\.[^.]+$/, "").replace(/[_]+/g, " ").slice(0, 120), dur, start: 0,
       p2p: { fid, owner: me.id, size: file.size, mime: file.type || mimeFor(file.name) }, by: me.id, byName: me.name, votes: {}, at: now() + added, thumb: "" };
-    if (!state.video && !added) send({ k: "load", video: item, pos: 0, playing: true });
+    if (!state.video && !added) send({ k: "load", video: item, pos: 0, playing: true, fresh: true });
     else send({ k: "qadd", item });
     added++;
   }

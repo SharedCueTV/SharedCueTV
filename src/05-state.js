@@ -38,6 +38,6 @@ const leader = () => [...people].sort((a, b) => (a.joinedAt - b.joinedAt) || (a.
 const isLeader = () => { const l = leader(); return !l || l.id === me.id; };
 const nameOf = id => (people.find(p => p.id === id) || {}).name;
 const vkey = v => v ? v.src + ":" + (v.src === "live" ? v.qid : v.ref) : "";
-const score = it => Object.values(it.votes || {}).reduce((a, b) => a + b, 0);
+const score = it => Object.values(it.votes || {}).reduce((a, b) => a + (+b || 0), 0);
 const sortedQueue = () => [...state.queue];
 const resortByVotes = () => { state.queue = [...state.queue].sort((a, b) => score(b) - score(a)); };

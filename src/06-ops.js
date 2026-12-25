@@ -9,12 +9,23 @@ function applyOp(op, local) {
   switch (op.k) {
     case "load": {
       if (op.prev && vkey(state.video) !== op.prev) return; // jemand war schneller
+      // Zwei fügen gleichzeitig das erste Video hinzu: Die kleinere qid läuft, das andere kommt in die Warteschlange.
+      // Jeder Browser entscheidet damit gleich, egal in welcher Reihenfolge die Nachrichten ankommen.
+      if (op.fresh && op.video && state.video) {
+        const cur = state.video;
+        if (vkey(cur) === vkey(op.video)) return;
+        const lose = state.freshAt && now() - state.freshAt < 5000 && op.video.qid < cur.qid ? cur : op.video;
+        if (!state.queue.some(q => q.qid === lose.qid)) state.queue.push(lose);
+        if (lose === op.video) { bump("added", op.video.byName); showNotice(`${actor} hat „${op.video.title}“ zur Warteschlange hinzugefügt`); break; }
+        showNotice(`Zwei Videos gleichzeitig – „${cur.title}“ ist jetzt in der Warteschlange`);
+      }
       if (op.video) {
         ST().videos++;
         if (op.video.qid && !state.queue.some(q => q.qid === op.video.qid) && !op.prev && op.video.by === op.by) bump("added", op.video.byName);
       }
       if (bc.active && !(op.video && op.video.src === "live" && op.video.ref === me.id)) stopBroadcast(true);
       state.video = op.video;
+      state.freshAt = op.fresh ? now() : 0;
       setPb(op.playing !== false, op.pos || 0, 1);
       // Gemeinsamer Start: alle laden, halten an der Startposition an und laufen erst zusammen los
       state.startHold = op.video && op.playing !== false && START_HOLD_SRCS.has(op.video.src) ? { key: vkey(op.video), pos: op.pos || 0, at: now(), ready: {} } : null;
@@ -25,8 +36,11 @@ function applyOp(op, local) {
       if (!local && op.video) actorToast(`${actor} startet: ${op.video.title}`);
       break;
     }
-    case "play": state.adHeld = false; state.startHold = null; setPb(true, op.pos); if (op.start) break; if (!local) actorToast(`${actor} hat abgespielt`); flash("play_arrow"); break;
-    case "ready": if (state.startHold && state.startHold.key === op.v) state.startHold.ready[op.by] = 1; return;
+    case "play":
+      // Gemeinsamer Start nur, wenn hier noch gewartet wird – sonst hätte er z. B. eine Pause von eben überschrieben
+      if (op.start && !(state.startHold && (op.v == null || state.startHold.key === op.v))) return;
+      state.adHeld = false; state.startHold = null; setPb(true, op.pos); if (op.start) break; if (!local) actorToast(`${actor} hat abgespielt`); flash("play_arrow"); break;
+    case "ready": { const h = state.startHold; if (h && h.key === op.v) { h.ready[op.by] = 1; h.firstAt = h.firstAt || now(); } return; }
     case "pause": state.startHold = null; setPb(false, op.pos); if (!local) actorToast(`${actor} hat pausiert`); flash("pause"); break;
     case "seek": state.startHold = null; setPb(state.pb.playing, op.pos); if (!local) actorToast(`${actor} spult zu ${fmt(op.pos)}`); break;
     case "qadd":
@@ -39,7 +53,7 @@ function applyOp(op, local) {
       if (!local) showNotice(`${actor} hat eine Playlist mit ${(op.items || []).length} Videos hinzugefügt`);
       break;
     case "rate":
-      setPb(state.pb.playing, op.pos, clamp(+op.rate || 1, 0.25, 2));
+      setPb(state.pb.playing, op.pos ?? expectedPos(), clamp(+op.rate || 1, 0.25, 2));
       if (!local) actorToast(`${actor}: Geschwindigkeit ${fmtRate(RATE())}`);
       break;
     case "upnext":
@@ -71,7 +85,7 @@ function applyOp(op, local) {
       state.adWait = (state.adWait || []).filter(x => x.id !== op.by);
       if (op.on) {
         state.adWait.push({ id: op.by, name: op.name });
-        if (state.pb.playing && !state.adHeld) { setPb(false, op.pos); state.adHeld = true; adHeldSince = now(); }
+        if (state.pb.playing && !state.adHeld) { setPb(false, op.pos ?? expectedPos()); state.adHeld = true; adHeldSince = now(); }
       } else releaseAdHold();
       break;
     }
@@ -112,6 +126,7 @@ function applyOp(op, local) {
   syncPlayer(true);
 }
 
+let otherVideoSince = 0;   // seit wann der Leader ein anderes Video meldet als hier läuft
 function onMessage(t, d, from) {
   if (t === "op") { if (synced && validOp(d, from)) applyOp(d, false); return; }
   if (t === "hello") {
@@ -128,7 +143,7 @@ function onMessage(t, d, from) {
     return;
   }
   if (t === "snap") {
-    if (d.to !== me.id || (synced && !refreshWanted)) return;
+    if (!d || d.to !== me.id || (synced && !refreshWanted)) return;
     const clean = cleanSnapshot(d.state);
     if (!clean) return;
     const wasRefresh = synced && refreshWanted;
@@ -138,15 +153,25 @@ function onMessage(t, d, from) {
     if (state.startHold) state.startHold.at = now();
     if (state.poll) state.poll.endsAt = now() + (state.poll.leftMs || 0);
     mergeSavedStats();
-    if (wasRefresh) actorToast("Wieder verbunden – Stand aktualisiert");
+    if (wasRefresh) actorToast("Stand aktualisiert");
     if (!state.title) state.title = "Raum " + room.code;
     renderAll(); syncPlayer(true);
     return;
   }
   if (t === "tick") {
-    if (!synced || from === me.id) return;
-    if (vkey(state.video) !== d.v) return;
+    if (!synced || from === me.id || !validTick(d)) return;
+    if (vkey(state.video) !== d.v) {
+      // Bleibt das so (Nachricht verloren, zwei haben gleichzeitig geklickt), den Stand des Leaders holen
+      if (!otherVideoSince) otherVideoSince = now();
+      else if (now() - otherVideoSince > 2500) { otherVideoSince = 0; requestRefresh(); }
+      return;
+    }
+    otherVideoSince = 0;
+    const missedStart = !!state.startHold;   // der Raum läuft schon → Start-Nachricht ging verloren
+    if (missedStart && now() - state.startHold.at < 1500) return;   // Takt noch von vor dem Neustart desselben Videos
+    state.startHold = null;
     setPb(d.playing, d.pos, d.rate || RATE());
+    if (missedStart) syncPlayer(true);       // gleich genau aufschließen, nicht nur in die Toleranz
     return;
   }
 }

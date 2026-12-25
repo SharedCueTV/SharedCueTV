@@ -546,7 +546,7 @@ const leader = () => [...people].sort((a, b) => (a.joinedAt - b.joinedAt) || (a.
 const isLeader = () => { const l = leader(); return !l || l.id === me.id; };
 const nameOf = id => (people.find(p => p.id === id) || {}).name;
 const vkey = v => v ? v.src + ":" + (v.src === "live" ? v.qid : v.ref) : "";
-const score = it => Object.values(it.votes || {}).reduce((a, b) => a + b, 0);
+const score = it => Object.values(it.votes || {}).reduce((a, b) => a + (+b || 0), 0);
 const sortedQueue = () => [...state.queue];
 const resortByVotes = () => { state.queue = [...state.queue].sort((a, b) => score(b) - score(a)); };
 
@@ -562,12 +562,23 @@ function applyOp(op, local) {
   switch (op.k) {
     case "load": {
       if (op.prev && vkey(state.video) !== op.prev) return; // jemand war schneller
+      // Zwei fügen gleichzeitig das erste Video hinzu: Die kleinere qid läuft, das andere kommt in die Warteschlange.
+      // Jeder Browser entscheidet damit gleich, egal in welcher Reihenfolge die Nachrichten ankommen.
+      if (op.fresh && op.video && state.video) {
+        const cur = state.video;
+        if (vkey(cur) === vkey(op.video)) return;
+        const lose = state.freshAt && now() - state.freshAt < 5000 && op.video.qid < cur.qid ? cur : op.video;
+        if (!state.queue.some(q => q.qid === lose.qid)) state.queue.push(lose);
+        if (lose === op.video) { bump("added", op.video.byName); showNotice(`${actor} hat „${op.video.title}“ zur Warteschlange hinzugefügt`); break; }
+        showNotice(`Zwei Videos gleichzeitig – „${cur.title}“ ist jetzt in der Warteschlange`);
+      }
       if (op.video) {
         ST().videos++;
         if (op.video.qid && !state.queue.some(q => q.qid === op.video.qid) && !op.prev && op.video.by === op.by) bump("added", op.video.byName);
       }
       if (bc.active && !(op.video && op.video.src === "live" && op.video.ref === me.id)) stopBroadcast(true);
       state.video = op.video;
+      state.freshAt = op.fresh ? now() : 0;
       setPb(op.playing !== false, op.pos || 0, 1);
       // Gemeinsamer Start: alle laden, halten an der Startposition an und laufen erst zusammen los
       state.startHold = op.video && op.playing !== false && START_HOLD_SRCS.has(op.video.src) ? { key: vkey(op.video), pos: op.pos || 0, at: now(), ready: {} } : null;
@@ -578,8 +589,11 @@ function applyOp(op, local) {
       if (!local && op.video) actorToast(`${actor} startet: ${op.video.title}`);
       break;
     }
-    case "play": state.adHeld = false; state.startHold = null; setPb(true, op.pos); if (op.start) break; if (!local) actorToast(`${actor} hat abgespielt`); flash("play_arrow"); break;
-    case "ready": if (state.startHold && state.startHold.key === op.v) state.startHold.ready[op.by] = 1; return;
+    case "play":
+      // Gemeinsamer Start nur, wenn hier noch gewartet wird – sonst hätte er z. B. eine Pause von eben überschrieben
+      if (op.start && !(state.startHold && (op.v == null || state.startHold.key === op.v))) return;
+      state.adHeld = false; state.startHold = null; setPb(true, op.pos); if (op.start) break; if (!local) actorToast(`${actor} hat abgespielt`); flash("play_arrow"); break;
+    case "ready": { const h = state.startHold; if (h && h.key === op.v) { h.ready[op.by] = 1; h.firstAt = h.firstAt || now(); } return; }
     case "pause": state.startHold = null; setPb(false, op.pos); if (!local) actorToast(`${actor} hat pausiert`); flash("pause"); break;
     case "seek": state.startHold = null; setPb(state.pb.playing, op.pos); if (!local) actorToast(`${actor} spult zu ${fmt(op.pos)}`); break;
     case "qadd":
@@ -592,7 +606,7 @@ function applyOp(op, local) {
       if (!local) showNotice(`${actor} hat eine Playlist mit ${(op.items || []).length} Videos hinzugefügt`);
       break;
     case "rate":
-      setPb(state.pb.playing, op.pos, clamp(+op.rate || 1, 0.25, 2));
+      setPb(state.pb.playing, op.pos ?? expectedPos(), clamp(+op.rate || 1, 0.25, 2));
       if (!local) actorToast(`${actor}: Geschwindigkeit ${fmtRate(RATE())}`);
       break;
     case "upnext":
@@ -624,7 +638,7 @@ function applyOp(op, local) {
       state.adWait = (state.adWait || []).filter(x => x.id !== op.by);
       if (op.on) {
         state.adWait.push({ id: op.by, name: op.name });
-        if (state.pb.playing && !state.adHeld) { setPb(false, op.pos); state.adHeld = true; adHeldSince = now(); }
+        if (state.pb.playing && !state.adHeld) { setPb(false, op.pos ?? expectedPos()); state.adHeld = true; adHeldSince = now(); }
       } else releaseAdHold();
       break;
     }
@@ -665,6 +679,7 @@ function applyOp(op, local) {
   syncPlayer(true);
 }
 
+let otherVideoSince = 0;   // seit wann der Leader ein anderes Video meldet als hier läuft
 function onMessage(t, d, from) {
   if (t === "op") { if (synced && validOp(d, from)) applyOp(d, false); return; }
   if (t === "hello") {
@@ -681,7 +696,7 @@ function onMessage(t, d, from) {
     return;
   }
   if (t === "snap") {
-    if (d.to !== me.id || (synced && !refreshWanted)) return;
+    if (!d || d.to !== me.id || (synced && !refreshWanted)) return;
     const clean = cleanSnapshot(d.state);
     if (!clean) return;
     const wasRefresh = synced && refreshWanted;
@@ -691,15 +706,25 @@ function onMessage(t, d, from) {
     if (state.startHold) state.startHold.at = now();
     if (state.poll) state.poll.endsAt = now() + (state.poll.leftMs || 0);
     mergeSavedStats();
-    if (wasRefresh) actorToast("Wieder verbunden – Stand aktualisiert");
+    if (wasRefresh) actorToast("Stand aktualisiert");
     if (!state.title) state.title = "Raum " + room.code;
     renderAll(); syncPlayer(true);
     return;
   }
   if (t === "tick") {
-    if (!synced || from === me.id) return;
-    if (vkey(state.video) !== d.v) return;
+    if (!synced || from === me.id || !validTick(d)) return;
+    if (vkey(state.video) !== d.v) {
+      // Bleibt das so (Nachricht verloren, zwei haben gleichzeitig geklickt), den Stand des Leaders holen
+      if (!otherVideoSince) otherVideoSince = now();
+      else if (now() - otherVideoSince > 2500) { otherVideoSince = 0; requestRefresh(); }
+      return;
+    }
+    otherVideoSince = 0;
+    const missedStart = !!state.startHold;   // der Raum läuft schon → Start-Nachricht ging verloren
+    if (missedStart && now() - state.startHold.at < 1500) return;   // Takt noch von vor dem Neustart desselben Videos
+    state.startHold = null;
     setPb(d.playing, d.pos, d.rate || RATE());
+    if (missedStart) syncPlayer(true);       // gleich genau aufschließen, nicht nur in die Toleranz
     return;
   }
 }
@@ -717,13 +742,16 @@ const isId = v => isStr(v, 64) && v.length > 0;
 const isOptBool = v => v == null || typeof v === "boolean";
 const validColor = c => c == null || (isStr(c, 40) && /^(#[0-9a-f]{3,8}|hsla?\([\d.,%\s]+\))$/i.test(c));
 
+const VOTES = new Set([-1, 0, 1]);
+const validMsg = m => !!m && typeof m === "object" && isStr(m.text, 1000) && isOptStr(m.id, 32) && isOptStr(m.name, 40) && isOptStr(m.by, 64) && validColor(m.color) && isOptNum(m.ts, 0, 1e14);
+
 function validItem(it) {
   if (!it || typeof it !== "object") return false;
   if (!isStr(it.src, 8) || !MEDIA_SRCS.has(it.src)) return false;
   if (!isStr(it.ref, 2048) || !isOptStr(it.qid, 32) || !isOptStr(it.title, 300) || !isOptStr(it.author, 120)) return false;
   if (!isOptStr(it.by, 64) || !isOptStr(it.byName, 40) || !isOptStr(it.kind, 16) || !isOptNum(it.start, 0, 1e6) || !isOptNum(it.dur, 0, 1e7)) return false;
   if (it.thumb != null && !(it.thumb === "" || (isStr(it.thumb, 600) && /^https:\/\//.test(it.thumb)))) return false;
-  if (it.votes != null && (typeof it.votes !== "object" || Array.isArray(it.votes) || Object.keys(it.votes).length > 200)) return false;
+  if (it.votes != null && (typeof it.votes !== "object" || Array.isArray(it.votes) || Object.keys(it.votes).length > 200 || !Object.values(it.votes).every(v => VOTES.has(v)))) return false;
   if (it.p2p != null) {
     const f = it.p2p;
     if (typeof f !== "object" || !isId(f.fid) || !isId(f.owner) || !isNum(f.size, 0, 1e12) || !isOptStr(f.mime, 100)) return false;
@@ -733,8 +761,8 @@ function validItem(it) {
 }
 
 const OP_RULES = {
-  load: op => (op.video == null || validItem(op.video)) && isOptNum(op.pos, -10, 1e7) && isOptBool(op.playing) && isOptStr(op.prev, 2100),
-  play: op => isNum(op.pos, -10, 1e7) && isOptBool(op.start),
+  load: op => (op.video == null || validItem(op.video)) && isOptNum(op.pos, -10, 1e7) && isOptBool(op.playing) && isOptStr(op.prev, 2100) && isOptBool(op.fresh),
+  play: op => isNum(op.pos, -10, 1e7) && isOptBool(op.start) && isOptStr(op.v, 2100),
   ready: op => isStr(op.v, 2100),
   pause: op => isNum(op.pos, -10, 1e7),
   seek: op => isNum(op.pos, -10, 1e7),
@@ -742,18 +770,18 @@ const OP_RULES = {
   qadd: op => validItem(op.item),
   qaddMany: op => Array.isArray(op.items) && op.items.length <= 500 && op.items.every(validItem),
   qdel: op => isStr(op.qid, 32),
-  qvote: op => isStr(op.qid, 32),
+  qvote: op => isStr(op.qid, 32) && (op.v == null || VOTES.has(op.v)),
   qmove: op => isStr(op.qid, 32) && isOptNum(op.to, 0, 10000),
   qclear: () => true,
   upnext: op => isStr(op.prev, 2100) && (op.video == null || validItem(op.video)) && isOptNum(op.secs, 0, 60),
   upnextCancel: () => true,
-  ad: op => isOptBool(op.on),
+  ad: op => isOptBool(op.on) && isOptNum(op.pos, -10, 1e7),
   adClear: () => true,
-  chat: op => !!op.msg && typeof op.msg === "object" && isStr(op.msg.text, 1000) && isOptStr(op.msg.id, 32) && isOptStr(op.msg.name, 40) && validColor(op.msg.color),
+  chat: op => validMsg(op.msg),
   react: op => isStr(op.emoji, 16),
   poll: op => isStr(op.pid, 32) && Array.isArray(op.options) && op.options.length >= 2 && op.options.length <= 6 && op.options.every(validItem) && isOptNum(op.secs, 5, 600),
   pollVote: op => isStr(op.pid, 32) && isNum(op.idx, 0, 10),
-  pollEnd: op => isOptStr(op.pid, 32),
+  pollEnd: op => isOptStr(op.pid, 32) && isOptNum(op.winner, 0, 10),
   countdown: () => true,
   voice: op => isStr(op.t, 16) && isOptStr(op.to, 64),
   live: op => isStr(op.t, 16) && isOptStr(op.to, 64) && isOptStr(op.sid, 16),
@@ -784,22 +812,43 @@ function validOp(op, from) {
   try { return OP_RULES[op.k](op) === true; } catch { return false; }
 }
 
-// Snapshot vom Leader (beim Beitreten): grob prüfen und unbrauchbare Teile entfernen
+// Regelmäßiger Positions-Abgleich des Leaders
+const validTick = d => !!d && typeof d === "object" && isStr(d.v, 2100) && isNum(d.pos, -10, 1e7) && isOptBool(d.playing) && isOptNum(d.rate, 0.25, 2);
+
+// Teilnehmerliste: Angaben stammen von den anderen Browsern
+const cleanPeople = list => list.filter(p => p && isId(p.id)).map(p => ({
+  id: p.id, name: String(p.name || "?").slice(0, 40), color: isStr(p.color, 40) && validColor(p.color) ? p.color : colorFor(p.id), joinedAt: isNum(p.joinedAt, 0, 1e14) ? p.joinedAt : 1e14
+}));
+
+// Zähler wie { Name: Zahl } – alles andere fliegt raus
+function cleanCounts(m, lo, hi) {
+  const out = {};
+  if (m && typeof m === "object" && !Array.isArray(m)) for (const [k, v] of Object.entries(m).slice(0, 200)) if (isStr(k, 64) && isNum(v, lo, hi)) out[k] = v;
+  return out;
+}
+
+// Snapshot vom Leader (beim Beitreten): nur bekannte Felder übernehmen, jedes geprüft
 function cleanSnapshot(s) {
   if (!s || typeof s !== "object") return null;
-  const out = { ...s };
+  const out = {};
   out.queue = Array.isArray(s.queue) ? s.queue.filter(validItem).slice(0, 1000) : [];
-  out.chat = Array.isArray(s.chat) ? s.chat.filter(m => m && typeof m === "object" && isStr(m.text, 1000)).slice(-CHAT_MAX) : [];
+  out.chat = Array.isArray(s.chat) ? s.chat.filter(validMsg).slice(-CHAT_MAX) : [];
   out.video = s.video && validItem(s.video) ? s.video : null;
   const pb = s.pb || {};
   out.pb = { playing: !!pb.playing, pos: isNum(pb.pos, 0, 1e7) ? pb.pos : 0, at: 0, rate: isNum(pb.rate, 0.25, 2) ? pb.rate : 1 };
   out.title = isStr(s.title, 200) ? s.title : "";
-  if (!s.settings || typeof s.settings !== "object") out.settings = { voice: true, cam: true };
-  if (!s.stats || typeof s.stats !== "object") out.stats = freshStats();
-  if (!Array.isArray(s.adWait)) out.adWait = [];
+  const se = s.settings && typeof s.settings === "object" ? s.settings : {};
+  out.settings = { voice: se.voice !== false, cam: se.voice !== false && se.cam !== false };
+  if (isStr(se.fsCams, 16)) out.settings.fsCams = se.fsCams;
+  const st = s.stats && typeof s.stats === "object" ? s.stats : {};
+  out.stats = { added: cleanCounts(st.added, 0, 1e9), upv: cleanCounts(st.upv, 0, 1e9), react: cleanCounts(st.react, 0, 1e9), sec: isNum(st.sec, 0, 1e9) ? st.sec : 0, videos: isNum(st.videos, 0, 1e9) ? st.videos : 0 };
+  out.adWait = Array.isArray(s.adWait) ? s.adWait.filter(x => x && isId(x.id) && isOptStr(x.name, 40)).slice(0, 50).map(x => ({ id: x.id, name: x.name })) : [];
+  out.adHeld = s.adHeld === true;
   const h = s.startHold;
   out.startHold = h && typeof h === "object" && isStr(h.key, 2100) && isNum(h.pos, 0, 1e7) ? { key: h.key, pos: h.pos, at: 0, ready: {} } : null;
-  if (s.poll && (typeof s.poll !== "object" || !Array.isArray(s.poll.options) || !s.poll.options.every(validItem))) out.poll = null;
+  const po = s.poll;
+  out.poll = po && typeof po === "object" && isStr(po.pid, 32) && Array.isArray(po.options) && po.options.length >= 2 && po.options.length <= 6 && po.options.every(validItem)
+    ? { pid: po.pid, options: po.options, votes: cleanCounts(po.votes, 0, 10), by: isId(po.by) ? po.by : "", name: isStr(po.name, 40) ? po.name : "", endsAt: 0, leftMs: isNum(po.leftMs, 0, 600000) ? po.leftMs : 0 } : null;
   return out;
 }
 
@@ -931,9 +980,9 @@ function renderAdHold() {
 }
 function enforce(fromOp) {
   if (!player || !player.ready || player.manual || !state.video || loadedKey !== vkey(state.video)) return;
-  if (player.inAd) return;
+  if (player.inAd) return;   // während Werbung nichts erzwingen – danach wird aufgeholt
   // Gemeinsamer Start: wer bereit ist, wartet angehalten auf die anderen
-  if (state.startHold && state.startHold.ready[me.id]) { if (player.isPlaying()) player.pause(); return; }   // während Werbung nichts erzwingen – danach wird aufgeholt
+  if (state.startHold && state.startHold.ready[me.id]) { if (player.isPlaying()) player.pause(); return; }
   const want = state.pb.playing;
   if (want && !player.isPlaying() && !player.isBuffering()) { player.play(); lastPlayCmd = now(); setTimeout(checkBlocked, 2000); }
   if (!want && player.isPlaying()) player.pause();
@@ -1067,10 +1116,12 @@ setInterval(() => {
 
 // ---------------------------------------------------------------- Gemeinsamer Start
 // Neues Video: Jeder Player lädt und läuft kurz an (damit er puffert), hält dann an der Startposition an
-// und meldet „bereit“. Sind alle bereit – oder nach START_HOLD_MAX –, startet der Leader für alle gleichzeitig.
+// und meldet „bereit“. Sind alle bereit, startet der Leader für alle gleichzeitig. Auf Langsame wird höchstens
+// START_HOLD_MAX gewartet – aber nie gestartet, solange noch bei niemandem ein Bild da ist.
 // Läuft bei jemandem Werbung, wartet der Raum wie sonst auch, bis sie vorbei ist (siehe Werbung/„ad-hold“).
 const START_HOLD_SRCS = new Set(["yt", "twv", "tt", "file"]);
 const START_HOLD_MAX = 3000;
+const START_HOLD_LIMIT = 30000;   // Notbremse, falls ein Player nie meldet, dass er läuft
 function startHoldTick() {
   const h = state.startHold;
   if (!h || !room || !synced) { renderStartHold(); return; }
@@ -1084,10 +1135,13 @@ function startHoldTick() {
     }
     if (ok) send({ k: "ready", v: h.key });
   }
-  const adWait = (state.adWait || []).length > 0;
-  if (state.startHold && isLeader() && !adWait && (people.every(p => h.ready[p.id]) || now() - h.at > START_HOLD_MAX)) {
-    send({ k: "play", pos: h.pos, start: true });
-  }
+  const adWait = (state.adWait || []).length > 0, waited = now() - h.at;
+  // Einer ist bereit und die Höchstwartezeit ist um (nach dem ersten „bereit“ noch 1 s für knappe Nachzügler)
+  const due = !adWait && !!h.firstAt && waited > START_HOLD_MAX && now() - h.firstAt > 1000;
+  h.dueAt = due ? h.dueAt || now() : 0;
+  if (isLeader()) {
+    if (!adWait && (due || waited > START_HOLD_LIMIT || people.every(p => h.ready[p.id]))) send({ k: "play", pos: h.pos, start: true, v: h.key });
+  } else if (due && now() - h.dueAt > 2500) { h.dueAt = now(); requestRefresh(); }   // Start-Nachricht verloren → Stand holen
   renderStartHold();
 }
 // Kleiner Hinweis oben im Bild, solange auf den gemeinsamen Start gewartet wird
@@ -1097,8 +1151,9 @@ function renderStartHold() {
   const show = !!h && !state.adHeld && now() - h.at > 400;
   el.hidden = !show;
   if (!show) return;
-  const late = now() - h.at > 1500 ? people.filter(p => !h.ready[p.id] && p.id !== me.id).map(p => p.name) : [];
-  $("#startHoldTxt").textContent = late.length ? `Startet gleich – warte auf ${late.join(", ")}` : "Startet gleich …";
+  const long = now() - h.at > 1500;
+  const late = long ? people.filter(p => !h.ready[p.id] && p.id !== me.id).map(p => p.name) : [];
+  $("#startHoldTxt").textContent = long && !h.firstAt ? "Video lädt …" : late.length ? `Startet gleich – warte auf ${late.join(", ")}` : "Startet gleich …";
 }
 setInterval(startHoldTick, 200);
 
@@ -1192,7 +1247,7 @@ function renderQueue() {
       </div>
       <div class="votes">
         <button type="button" data-act="up" class="${mine === 1 ? "on" : ""}" aria-label="Hochvoten" aria-pressed="${mine === 1}"><span class="ms ${mine === 1 ? "fill" : ""}">arrow_upward</span></button>
-        <span class="score">${sc}</span>
+        <span class="score">${esc(sc)}</span>
         <button type="button" data-act="down" class="${mine === -1 ? "on down" : ""}" aria-label="Runtervoten" aria-pressed="${mine === -1}"><span class="ms ${mine === -1 ? "fill" : ""}">arrow_downward</span></button>
       </div></div>`;
   }).join("");
@@ -1824,12 +1879,12 @@ function topList(map, unit) {
   if (!rows.length) return `<div class="muted" style="font-size:13px">Noch nichts.</div>`;
   const max = rows[0][1];
   return rows.map(([n, v], i) => `<div class="st-row"><span class="st-rank">${i === 0 ? "👑" : i + 1}</span><span class="st-name">${esc(n)}</span>
-    <span class="st-bar"><span style="width:${Math.round(v / max * 100)}%"></span></span><span class="st-val">${v}${unit}</span></div>`).join("");
+    <span class="st-bar"><span style="width:${Math.round(v / max * 100)}%"></span></span><span class="st-val">${esc(v)}${unit}</span></div>`).join("");
 }
 function renderStats() {
   const s = ST(), h = Math.floor(s.sec / 3600), m = Math.floor((s.sec % 3600) / 60);
   $("#statsBody").innerHTML = `
-    <div class="st-big"><div><b>${h ? h + " h " : ""}${m} min</b><span>zusammen geschaut</span></div><div><b>${s.videos}</b><span>Videos gestartet</span></div></div>
+    <div class="st-big"><div><b>${h ? h + " h " : ""}${m} min</b><span>zusammen geschaut</span></div><div><b>${esc(s.videos)}</b><span>Videos gestartet</span></div></div>
     <h4>Meiste Videos eingereicht</h4>${topList(s.added, "")}
     <h4>Meiste Upvotes bekommen</h4>${topList(s.upv, " ▲")}
     <h4>Reaktions-Könige</h4>${topList(s.react, "")}
@@ -2054,7 +2109,7 @@ async function addFiles(files) {
     myFiles.set(fid, { file, url });
     const item = { qid: uid(8), src: "file", ref: "p2p:" + fid, kind: isAudio ? "audio" : "video", title: file.name.replace(/\.[^.]+$/, "").replace(/[_]+/g, " ").slice(0, 120), dur, start: 0,
       p2p: { fid, owner: me.id, size: file.size, mime: file.type || mimeFor(file.name) }, by: me.id, byName: me.name, votes: {}, at: now() + added, thumb: "" };
-    if (!state.video && !added) send({ k: "load", video: item, pos: 0, playing: true });
+    if (!state.video && !added) send({ k: "load", video: item, pos: 0, playing: true, fresh: true });
     else send({ k: "qadd", item });
     added++;
   }
@@ -2403,6 +2458,7 @@ async function enterRoom({ name, code, pw, title, creating, settings }) {
   offlineSince = 0; backoff = 0;
   transport.on("presence", list => {
     const before = new Set(people.map(p => p.id));
+    list = cleanPeople(list);
     people = list;
     const after = new Set(list.map(p => p.id));
     for (const p of list) if (!before.has(p.id) && p.id !== me.id) sys(`${p.name} ist beigetreten`);
@@ -2469,7 +2525,7 @@ async function addLink(raw, inputEl) {
   if (inputEl) { inputEl.disabled = false; inputEl.focus(); }
   if (!item) { toast("TikTok-Kurzlink nicht lesbar. Öffne ihn einmal und kopiere die volle Adresse (tiktok.com/@…/video/…).", 5000); return; }
   if (inputEl) inputEl.value = "";
-  if (!state.video) send({ k: "load", video: item, pos: item.start || 0, playing: true });
+  if (!state.video) send({ k: "load", video: item, pos: item.start || 0, playing: true, fresh: true });
   else { send({ k: "qadd", item }); toast("Zur Warteschlange hinzugefügt"); }
 }
 // YouTube-Playlist: Video-IDs über einen unsichtbaren YouTube-Player holen (kein API-Schlüssel nötig)
@@ -2507,7 +2563,7 @@ async function addPlaylist(list, inputEl) {
   }));
   if (inputEl) { inputEl.disabled = false; inputEl.value = ""; inputEl.focus(); }
   let rest = items;
-  if (!state.video) { send({ k: "load", video: items[0], pos: 0, playing: true }); rest = items.slice(1); }
+  if (!state.video) { send({ k: "load", video: items[0], pos: 0, playing: true, fresh: true }); rest = items.slice(1); }
   if (rest.length) send({ k: "qaddMany", items: rest });
   toast(`Playlist: ${items.length} Videos hinzugefügt`, 3000);
 }
@@ -2623,11 +2679,9 @@ $("#back10").onclick = () => userSeek(curPos() - 10);
 $("#fwd10").onclick = () => userSeek(curPos() + 10);
 $("#skipBtn").onclick = () => { if (!state.queue.length) { toast("Die Warteschlange ist leer."); return; } const n = sortedQueue()[0]; send({ k: "load", video: n, pos: n.start || 0, playing: true }); };
 $("#resyncBtn").onclick = () => {
-  if (!player || !player.ready) return;
-  if (!player.live) player.seek(expectedPos());
-  lastCorrection = now();
-  transport && transport.send("hello", {}); // frischen Stand holen
-  synced = true;
+  // Frischen Stand vom Leader holen; wer gerade erst beitritt, fragt einfach noch einmal nach
+  if (synced) requestRefresh(); else transport && transport.send("hello", {});
+  if (player && player.ready) { if (!player.live) player.seek(expectedPos()); lastCorrection = now(); }
   toast("Neu synchronisiert");
 };
 const seekEl = $("#seek");
@@ -2717,6 +2771,7 @@ document.addEventListener("keydown", e => {
   if (e.key === "Escape") { $("#inviteModal").hidden = true; $("#settingsModal").hidden = true; $("#extModal").hidden = true; $("#meMenu").hidden = true; return; }
   const tag = (e.target.tagName || "").toLowerCase();
   if (tag === "input" || tag === "textarea" || e.target.isContentEditable) return;
+  if (e.ctrlKey || e.metaKey || e.altKey) return;   // Browser-Kürzel wie Strg+L oder Strg+F in Ruhe lassen
   if (e.key === " " || e.key === "k") { e.preventDefault(); userToggle(); }
   else if (e.key === "ArrowLeft" || e.key === "j") { e.preventDefault(); $("#back10").click(); }
   else if (e.key === "ArrowRight" || e.key === "l") { e.preventDefault(); $("#fwd10").click(); }

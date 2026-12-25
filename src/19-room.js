@@ -38,6 +38,7 @@ async function enterRoom({ name, code, pw, title, creating, settings }) {
   offlineSince = 0; backoff = 0;
   transport.on("presence", list => {
     const before = new Set(people.map(p => p.id));
+    list = cleanPeople(list);
     people = list;
     const after = new Set(list.map(p => p.id));
     for (const p of list) if (!before.has(p.id) && p.id !== me.id) sys(`${p.name} ist beigetreten`);
