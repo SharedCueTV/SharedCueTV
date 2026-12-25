@@ -530,6 +530,10 @@ let lastPlayCmd = 0;
 let chatActive = false;
 let refreshWanted = false;  // frischen Stand anfordern (nach Verbindungsabbruch)
 let offlineSince = 0, reconnectT = null, backoff = 0, hiddenAt = 0;
+let liveOn = false;         // Verbindung steht gerade
+let everOnline = false;     // in diesem Raum schon einmal verbunden gewesen
+let soloClaim = false;      // niemand hat auf „hello“ geantwortet → Stand selbst angenommen
+const hasContent = () => !!(state.video || state.queue.length || state.chat.length);
 const fmtRate = r => String(+r.toFixed(2)).replace(".", ",") + "×";
 
 function freshStats() { return { added: {}, upv: {}, react: {}, sec: 0, videos: 0 }; }
@@ -679,35 +683,42 @@ function applyOp(op, local) {
   syncPlayer(true);
 }
 
+// Raumzustand an einen Teilnehmer schicken
+const snapWait = new Map();   // id → Timer: Vertretung, falls der Leader nicht antwortet
+function sendSnap(to) {
+  const snap = JSON.parse(JSON.stringify(state));
+  if (snap.poll) snap.poll.leftMs = Math.max(0, state.poll.endsAt - now());
+  const own = player && player.ready && loadedKey === vkey(state.video) && isLeader() && !player.manual && !player.live && !player.inAd && !player.isBuffering() && Math.abs(player.time() - expectedPos()) < 3;
+  snap.pb = { playing: state.pb.playing, pos: own ? player.time() : expectedPos(), at: 0, rate: RATE() };
+  transport.send("snap", { to, state: snap });
+}
 let otherVideoSince = 0;   // seit wann der Leader ein anderes Video meldet als hier läuft
 function onMessage(t, d, from) {
   if (t === "op") { if (synced && validOp(d, from)) applyOp(d, false); return; }
   if (t === "hello") {
-    // Der Leader (ohne den Neuen) schickt den Raumzustand
-    const others = people.filter(p => p.id !== from);
-    const l = [...others].sort((a, b) => (a.joinedAt - b.joinedAt) || (a.id < b.id ? -1 : 1))[0];
-    if (synced && (!l || l.id === me.id)) {
-      const snap = JSON.parse(JSON.stringify(state));
-      if (snap.poll) snap.poll.leftMs = Math.max(0, state.poll.endsAt - now());
-      snap.pb = { playing: state.pb.playing, pos: player && loadedKey === vkey(state.video) && isLeader() && !player.manual && !player.live ? player.time() : expectedPos(), at: 0, rate: RATE() };
-      transport.send("snap", { to: from, state: snap });
-    }
+    // Der Leader (ohne den Neuen) schickt den Raumzustand. Antwortet er nicht (Tab eingefroren, Verbindung weg,
+    // steht aber noch in der Liste), springt der Nächste ein.
+    const rank = people.filter(p => p.id !== from).sort((a, b) => (a.joinedAt - b.joinedAt) || (a.id < b.id ? -1 : 1)).findIndex(p => p.id === me.id);
+    if (synced && rank <= 0) sendSnap(from);
+    else if (synced && !snapWait.has(from)) snapWait.set(from, setTimeout(() => { snapWait.delete(from); if (room && synced) sendSnap(from); }, 400 * Math.min(rank, 5)));
     if (voice.on) transport.send("op", { k: "voice", t: "here", by: me.id, name: me.name, muted: voice.muted });
     return;
   }
   if (t === "snap") {
+    if (d && d.to !== me.id) { clearTimeout(snapWait.get(d.to)); snapWait.delete(d.to); }   // schon beantwortet
     if (!d || d.to !== me.id || (synced && !refreshWanted)) return;
     const clean = cleanSnapshot(d.state);
     if (!clean) return;
     const wasRefresh = synced && refreshWanted;
     synced = true; refreshWanted = false;
+    const myTitle = state.title;
     state = clean;
     state.pb.at = now();
     if (state.startHold) state.startHold.at = now();
     if (state.poll) state.poll.endsAt = now() + (state.poll.leftMs || 0);
     mergeSavedStats();
     if (wasRefresh) actorToast("Stand aktualisiert");
-    if (!state.title) state.title = "Raum " + room.code;
+    if (!state.title || state.title === "Raum " + room.code) state.title = myTitle || "Raum " + room.code;
     renderAll(); syncPlayer(true);
     return;
   }
@@ -1121,6 +1132,7 @@ setInterval(() => {
 // Läuft bei jemandem Werbung, wartet der Raum wie sonst auch, bis sie vorbei ist (siehe Werbung/„ad-hold“).
 const START_HOLD_SRCS = new Set(["yt", "twv", "tt", "file"]);
 const START_HOLD_MAX = 3000;
+let holdAsked = "";                // für dieses Video schon beim Leader nachgefragt
 const START_HOLD_LIMIT = 30000;   // Notbremse, falls ein Player nie meldet, dass er läuft
 function startHoldTick() {
   const h = state.startHold;
@@ -1141,7 +1153,11 @@ function startHoldTick() {
   h.dueAt = due ? h.dueAt || now() : 0;
   if (isLeader()) {
     if (!adWait && (due || waited > START_HOLD_LIMIT || people.every(p => h.ready[p.id]))) send({ k: "play", pos: h.pos, start: true, v: h.key });
-  } else if (due && now() - h.dueAt > 2500) { h.dueAt = now(); requestRefresh(); }   // Start-Nachricht verloren → Stand holen
+  } else if (due && now() - h.dueAt > 2500) {
+    // Start-Nachricht verloren → Stand holen. Wird danach immer noch gewartet, ist der Leader weg → selbst starten.
+    if (holdAsked === h.key) { holdAsked = ""; send({ k: "play", pos: h.pos, start: true, v: h.key }); }
+    else { holdAsked = h.key; h.dueAt = now(); requestRefresh(); }
+  }
   renderStartHold();
 }
 // Kleiner Hinweis oben im Bild, solange auf den gemeinsamen Start gewartet wird
@@ -1170,7 +1186,7 @@ function renderHead() {
   document.title = (state.title ? state.title + " · " : "") + "SharedCueTV";
   const n = people.length;
   $("#roomSub").textContent = `${n} ${n === 1 ? "Person" : "Personen"} im Raum · Code ${room.code}` + (room.pw ? " · mit Passwort" : "") + (!roomAllows("voice") ? " · ohne Sprachchat" : !roomAllows("cam") ? " · ohne Webcams" : "");
-  $("#liveTxt").textContent = `${n} ${n === 1 ? "Person" : "Freunde"} synchron`;
+  if (liveOn) $("#liveTxt").textContent = synced ? `${n} ${n === 1 ? "Person" : "Freunde"} synchron` : "lade Raum …";
   $("#codeLabel").textContent = room.code;
   $("#roomName").textContent = state.title || "Raum";
   const ma = $("#meAvatar"); ma.textContent = initials(me.name); ma.style.background = me.color;
@@ -1773,22 +1789,27 @@ function requestRefresh() {
 function onStatus(s) {
   if (!room) return;
   if (s === "online") {
-    setLive(true);
+    const again = !!offlineSince, first = !everOnline;
+    offlineSince = 0; backoff = 0; everOnline = true;
     clearTimeout(reconnectT);
-    if (offlineSince) { offlineSince = 0; backoff = 0; setTimeout(requestRefresh, 800); }
+    setLive(true);
+    if (!synced) requestSnapshot(0);   // auch, wenn erst ein späterer Versuch geklappt hat
+    // Wer den Raum erstellt hat, aber erst spät hineinkam: nur nachfragen, wenn hier noch nichts drin ist
+    else if (first ? now() - me.joinedAt > 2000 && !hasContent() : again) setTimeout(requestRefresh, 800);
   } else {
     setLive(false, "getrennt – verbinde neu …");
     if (!offlineSince) offlineSince = now();
     scheduleReconnect();
   }
 }
+const RETRY_MS = [3000, 4000, 8000, 15000, 30000, 30000];
 function scheduleReconnect(delay) {
   clearTimeout(reconnectT);
   reconnectT = setTimeout(async () => {
     if (!room || !offlineSince || !transport) return;
     try { transport.leave(); await transport.connect(room.channel, me); }
     catch { backoff = Math.min(backoff + 1, 5); scheduleReconnect(); }
-  }, delay ?? 6000 * (1 + backoff));
+  }, delay ?? RETRY_MS[backoff]);
 }
 document.addEventListener("visibilitychange", () => {
   if (!room) return;
@@ -2455,7 +2476,7 @@ async function enterRoom({ name, code, pw, title, creating, settings }) {
   transport = HAS_SUPA ? new SupabaseTransport(CFG) : new LocalTransport();
   transport.on("message", onMessage);
   transport.on("status", onStatus);
-  offlineSince = 0; backoff = 0;
+  offlineSince = 0; backoff = 0; everOnline = false; soloClaim = false;
   transport.on("presence", list => {
     const before = new Set(people.map(p => p.id));
     list = cleanPeople(list);
@@ -2465,6 +2486,9 @@ async function enterRoom({ name, code, pw, title, creating, settings }) {
     for (const id of before) if (!after.has(id) && id !== me.id) { sys(`${(prevPeople.get(id) || {}).name || "Jemand"} hat den Raum verlassen`); voice.members.delete(id); closePeer(id); if (bc.peers.has(id)) { try { bc.peers.get(id).close(); } catch {} bc.peers.delete(id); } if (state.video && state.video.src === "live" && state.video.ref === id) { state.video = null; renderAll(); syncPlayer(true); } if ((state.adWait || []).some(x => x.id === id)) { state.adWait = state.adWait.filter(x => x.id !== id); releaseAdHold(); } }
     prevPeople = new Map(list.map(p => [p.id, p]));
     renderHead(); renderPeople();
+    // Ich dachte, ich sei allein – jemand war aber schon vor mir da und kam nur nicht durch: dessen Stand holen.
+    // Habe ich selbst schon etwas im Raum, bekommt der andere kurz Zeit, es zu übernehmen.
+    if (soloClaim && list.some(p => p.id !== me.id && p.joinedAt < me.joinedAt)) { soloClaim = false; setTimeout(requestRefresh, hasContent() ? 2500 : 200); }
   });
   try {
     await transport.connect(channel, me);
@@ -2475,25 +2499,27 @@ async function enterRoom({ name, code, pw, title, creating, settings }) {
     return;
   }
   finishEnterFx(true);
-  if (!synced) requestSnapshot(0);
 }
 let prevPeople = new Map();
+let snapshotT = null;
+// Raumzustand anfragen – startet bei jeder neuen Verbindung, solange noch keiner da ist (siehe onStatus)
 function requestSnapshot(n) {
-  if (synced || !transport) return;
+  clearTimeout(snapshotT);
+  if (synced || !transport || offlineSince) return;
   transport.send("hello", {});
-  setTimeout(() => {
-    if (synced) return;
-    if (people.length > 1 && n < 4) return requestSnapshot(n + 1);
-    if (n < 2) return requestSnapshot(n + 1);
+  snapshotT = setTimeout(() => {
+    if (synced || !room || offlineSince) return;
+    if (n < (people.length > 1 ? 4 : 2)) return requestSnapshot(n + 1);
     // Niemand antwortet → wir sind allein
-    synced = true;
+    synced = true; soloClaim = true;
     mergeSavedStats();
     state.title = state.title || "Raum " + room.code;
     renderAll();
-    toast(room.pw ? "Noch niemand hier. Sind deine Freunde schon drin? Dann prüfe das Passwort." : "Du bist als Erste(r) im Raum.", 5000);
+    if (people.length < 2) toast(room.pw ? "Noch niemand hier. Sind deine Freunde schon drin? Dann prüfe das Passwort." : "Du bist als Erste(r) im Raum.", 5000);
   }, 1200);
 }
 function setLive(on, txt) {
+  liveOn = on;
   $("#liveDot").classList.toggle("off", !on);
   if (txt) $("#liveTxt").textContent = txt; else renderHead();
 }
@@ -2501,7 +2527,9 @@ function leaveRoom() {
   saveStats(); pollSel = null;
   if (bc.active) endBroadcast();
   for (const id of [...viewerPeers.keys()]) liveClose(id);
-  voiceLeave(); hideUpNext(); clearTimeout(reconnectT); offlineSince = 0;
+  voiceLeave(); hideUpNext(); clearTimeout(reconnectT); clearTimeout(snapshotT); offlineSince = 0;
+  for (const t of snapWait.values()) clearTimeout(t);
+  snapWait.clear();
   voice.members.clear();
   transport && transport.leave(); transport = null;
   if (player) { player.destroy(); player = null; } loadedKey = "";
@@ -2680,7 +2708,7 @@ $("#fwd10").onclick = () => userSeek(curPos() + 10);
 $("#skipBtn").onclick = () => { if (!state.queue.length) { toast("Die Warteschlange ist leer."); return; } const n = sortedQueue()[0]; send({ k: "load", video: n, pos: n.start || 0, playing: true }); };
 $("#resyncBtn").onclick = () => {
   // Frischen Stand vom Leader holen; wer gerade erst beitritt, fragt einfach noch einmal nach
-  if (synced) requestRefresh(); else transport && transport.send("hello", {});
+  if (synced) requestRefresh(); else requestSnapshot(0);
   if (player && player.ready) { if (!player.live) player.seek(expectedPos()); lastCorrection = now(); }
   toast("Neu synchronisiert");
 };

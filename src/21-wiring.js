@@ -95,7 +95,7 @@ $("#fwd10").onclick = () => userSeek(curPos() + 10);
 $("#skipBtn").onclick = () => { if (!state.queue.length) { toast("Die Warteschlange ist leer."); return; } const n = sortedQueue()[0]; send({ k: "load", video: n, pos: n.start || 0, playing: true }); };
 $("#resyncBtn").onclick = () => {
   // Frischen Stand vom Leader holen; wer gerade erst beitritt, fragt einfach noch einmal nach
-  if (synced) requestRefresh(); else transport && transport.send("hello", {});
+  if (synced) requestRefresh(); else requestSnapshot(0);
   if (player && player.ready) { if (!player.live) player.seek(expectedPos()); lastCorrection = now(); }
   toast("Neu synchronisiert");
 };

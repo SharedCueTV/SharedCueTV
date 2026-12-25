@@ -10,7 +10,7 @@ function renderHead() {
   document.title = (state.title ? state.title + " · " : "") + "SharedCueTV";
   const n = people.length;
   $("#roomSub").textContent = `${n} ${n === 1 ? "Person" : "Personen"} im Raum · Code ${room.code}` + (room.pw ? " · mit Passwort" : "") + (!roomAllows("voice") ? " · ohne Sprachchat" : !roomAllows("cam") ? " · ohne Webcams" : "");
-  $("#liveTxt").textContent = `${n} ${n === 1 ? "Person" : "Freunde"} synchron`;
+  if (liveOn) $("#liveTxt").textContent = synced ? `${n} ${n === 1 ? "Person" : "Freunde"} synchron` : "lade Raum …";
   $("#codeLabel").textContent = room.code;
   $("#roomName").textContent = state.title || "Raum";
   const ma = $("#meAvatar"); ma.textContent = initials(me.name); ma.style.background = me.color;

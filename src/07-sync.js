@@ -266,6 +266,7 @@ setInterval(() => {
 // Läuft bei jemandem Werbung, wartet der Raum wie sonst auch, bis sie vorbei ist (siehe Werbung/„ad-hold“).
 const START_HOLD_SRCS = new Set(["yt", "twv", "tt", "file"]);
 const START_HOLD_MAX = 3000;
+let holdAsked = "";                // für dieses Video schon beim Leader nachgefragt
 const START_HOLD_LIMIT = 30000;   // Notbremse, falls ein Player nie meldet, dass er läuft
 function startHoldTick() {
   const h = state.startHold;
@@ -286,7 +287,11 @@ function startHoldTick() {
   h.dueAt = due ? h.dueAt || now() : 0;
   if (isLeader()) {
     if (!adWait && (due || waited > START_HOLD_LIMIT || people.every(p => h.ready[p.id]))) send({ k: "play", pos: h.pos, start: true, v: h.key });
-  } else if (due && now() - h.dueAt > 2500) { h.dueAt = now(); requestRefresh(); }   // Start-Nachricht verloren → Stand holen
+  } else if (due && now() - h.dueAt > 2500) {
+    // Start-Nachricht verloren → Stand holen. Wird danach immer noch gewartet, ist der Leader weg → selbst starten.
+    if (holdAsked === h.key) { holdAsked = ""; send({ k: "play", pos: h.pos, start: true, v: h.key }); }
+    else { holdAsked = h.key; h.dueAt = now(); requestRefresh(); }
+  }
   renderStartHold();
 }
 // Kleiner Hinweis oben im Bild, solange auf den gemeinsamen Start gewartet wird

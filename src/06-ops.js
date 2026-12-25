@@ -126,35 +126,42 @@ function applyOp(op, local) {
   syncPlayer(true);
 }
 
+// Raumzustand an einen Teilnehmer schicken
+const snapWait = new Map();   // id → Timer: Vertretung, falls der Leader nicht antwortet
+function sendSnap(to) {
+  const snap = JSON.parse(JSON.stringify(state));
+  if (snap.poll) snap.poll.leftMs = Math.max(0, state.poll.endsAt - now());
+  const own = player && player.ready && loadedKey === vkey(state.video) && isLeader() && !player.manual && !player.live && !player.inAd && !player.isBuffering() && Math.abs(player.time() - expectedPos()) < 3;
+  snap.pb = { playing: state.pb.playing, pos: own ? player.time() : expectedPos(), at: 0, rate: RATE() };
+  transport.send("snap", { to, state: snap });
+}
 let otherVideoSince = 0;   // seit wann der Leader ein anderes Video meldet als hier läuft
 function onMessage(t, d, from) {
   if (t === "op") { if (synced && validOp(d, from)) applyOp(d, false); return; }
   if (t === "hello") {
-    // Der Leader (ohne den Neuen) schickt den Raumzustand
-    const others = people.filter(p => p.id !== from);
-    const l = [...others].sort((a, b) => (a.joinedAt - b.joinedAt) || (a.id < b.id ? -1 : 1))[0];
-    if (synced && (!l || l.id === me.id)) {
-      const snap = JSON.parse(JSON.stringify(state));
-      if (snap.poll) snap.poll.leftMs = Math.max(0, state.poll.endsAt - now());
-      snap.pb = { playing: state.pb.playing, pos: player && loadedKey === vkey(state.video) && isLeader() && !player.manual && !player.live ? player.time() : expectedPos(), at: 0, rate: RATE() };
-      transport.send("snap", { to: from, state: snap });
-    }
+    // Der Leader (ohne den Neuen) schickt den Raumzustand. Antwortet er nicht (Tab eingefroren, Verbindung weg,
+    // steht aber noch in der Liste), springt der Nächste ein.
+    const rank = people.filter(p => p.id !== from).sort((a, b) => (a.joinedAt - b.joinedAt) || (a.id < b.id ? -1 : 1)).findIndex(p => p.id === me.id);
+    if (synced && rank <= 0) sendSnap(from);
+    else if (synced && !snapWait.has(from)) snapWait.set(from, setTimeout(() => { snapWait.delete(from); if (room && synced) sendSnap(from); }, 400 * Math.min(rank, 5)));
     if (voice.on) transport.send("op", { k: "voice", t: "here", by: me.id, name: me.name, muted: voice.muted });
     return;
   }
   if (t === "snap") {
+    if (d && d.to !== me.id) { clearTimeout(snapWait.get(d.to)); snapWait.delete(d.to); }   // schon beantwortet
     if (!d || d.to !== me.id || (synced && !refreshWanted)) return;
     const clean = cleanSnapshot(d.state);
     if (!clean) return;
     const wasRefresh = synced && refreshWanted;
     synced = true; refreshWanted = false;
+    const myTitle = state.title;
     state = clean;
     state.pb.at = now();
     if (state.startHold) state.startHold.at = now();
     if (state.poll) state.poll.endsAt = now() + (state.poll.leftMs || 0);
     mergeSavedStats();
     if (wasRefresh) actorToast("Stand aktualisiert");
-    if (!state.title) state.title = "Raum " + room.code;
+    if (!state.title || state.title === "Raum " + room.code) state.title = myTitle || "Raum " + room.code;
     renderAll(); syncPlayer(true);
     return;
   }

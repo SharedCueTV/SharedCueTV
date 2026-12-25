@@ -22,6 +22,10 @@ let lastPlayCmd = 0;
 let chatActive = false;
 let refreshWanted = false;  // frischen Stand anfordern (nach Verbindungsabbruch)
 let offlineSince = 0, reconnectT = null, backoff = 0, hiddenAt = 0;
+let liveOn = false;         // Verbindung steht gerade
+let everOnline = false;     // in diesem Raum schon einmal verbunden gewesen
+let soloClaim = false;      // niemand hat auf „hello“ geantwortet → Stand selbst angenommen
+const hasContent = () => !!(state.video || state.queue.length || state.chat.length);
 const fmtRate = r => String(+r.toFixed(2)).replace(".", ",") + "×";
 
 function freshStats() { return { added: {}, upv: {}, react: {}, sec: 0, videos: 0 }; }
